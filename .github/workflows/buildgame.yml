@@ -1,1 +1,1681 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Write project files
+        run: |
+          cat > 'settings.gradle.kts' <<'GAMEAI_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "GameAI"
+          include(":app")
+          GAMEAI_EOF
+          cat > 'build.gradle.kts' <<'GAMEAI_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          GAMEAI_EOF
+          cat > 'gradle.properties' <<'GAMEAI_EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          GAMEAI_EOF
+          mkdir -p 'app'
+          cat > 'app/build.gradle.kts' <<'GAMEAI_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.gameai.helper"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.gameai.helper"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          GAMEAI_EOF
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'GAMEAI_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".TapService"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+
+              </application>
+          </manifest>
+          GAMEAI_EOF
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/strings.xml' <<'GAMEAI_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Game AI</string>
+              <string name="service_desc">Shows a floating button and performs the taps and swipes of your saved combos.</string>
+          </resources>
+          GAMEAI_EOF
+          mkdir -p 'app/src/main/res/xml'
+          cat > 'app/src/main/res/xml/accessibility_config.xml' <<'GAMEAI_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:canTakeScreenshot="true"
+              android:description="@string/service_desc"
+              android:notificationTimeout="100" />
+          GAMEAI_EOF
+          mkdir -p 'app/src/main/java/com/gameai/helper'
+          cat > 'app/src/main/java/com/gameai/helper/ComboStore.kt' <<'GAMEAI_EOF'
+          package com.gameai.helper
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          data class Step(
+              val at: Long,
+              val x1: Float,
+              val y1: Float,
+              val x2: Float,
+              val y2: Float,
+              val duration: Long,
+              val cx: Float = Float.NaN,
+              val cy: Float = Float.NaN
+          )
+
+          data class Combo(var name: String, val steps: List<Step>)
+
+          object ComboStore {
+              private const val PREFS = "combos2"
+              private const val KEY = "data"
+
+              fun load(ctx: Context): MutableList<Combo> {
+                  val out = mutableListOf<Combo>()
+                  try {
+                      val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, "[]")
+                      val arr = JSONArray(raw)
+                      for (i in 0 until arr.length()) {
+                          val o = arr.getJSONObject(i)
+                          val sa = o.getJSONArray("steps")
+                          val steps = mutableListOf<Step>()
+                          for (j in 0 until sa.length()) {
+                              val a = sa.getJSONArray(j)
+                              steps.add(
+                                  Step(
+                                      a.getLong(0),
+                                      a.getDouble(1).toFloat(),
+                                      a.getDouble(2).toFloat(),
+                                      a.getDouble(3).toFloat(),
+                                      a.getDouble(4).toFloat(),
+                                      a.getLong(5)
+                                  )
+                              )
+                          }
+                          out.add(Combo(o.getString("name"), steps))
+                      }
+                  } catch (e: Exception) {
+                      // ignore broken data
+                  }
+                  return out
+              }
+
+              fun save(ctx: Context, list: List<Combo>) {
+                  val arr = JSONArray()
+                  for (c in list) {
+                      val o = JSONObject()
+                      o.put("name", c.name)
+                      val sa = JSONArray()
+                      for (s in c.steps) {
+                          val a = JSONArray()
+                          a.put(s.at)
+                          a.put(s.x1.toDouble())
+                          a.put(s.y1.toDouble())
+                          a.put(s.x2.toDouble())
+                          a.put(s.y2.toDouble())
+                          a.put(s.duration)
+                          sa.put(a)
+                      }
+                      o.put("steps", sa)
+                      arr.put(o)
+                  }
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      .edit().putString(KEY, arr.toString()).apply()
+              }
+          }
+          GAMEAI_EOF
+          mkdir -p 'app/src/main/java/com/gameai/helper'
+          cat > 'app/src/main/java/com/gameai/helper/MaxHeightScrollView.kt' <<'GAMEAI_EOF'
+          package com.gameai.helper
+
+          import android.content.Context
+          import android.widget.ScrollView
+
+          class MaxHeightScrollView(ctx: Context, private val maxH: Int) : ScrollView(ctx) {
+              override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                  super.onMeasure(
+                      widthMeasureSpec,
+                      MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
+                  )
+              }
+          }
+          GAMEAI_EOF
+          mkdir -p 'app/src/main/java/com/gameai/helper'
+          cat > 'app/src/main/java/com/gameai/helper/TapService.kt' <<'GAMEAI_EOF'
+          package com.gameai.helper
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.util.DisplayMetrics
+          import android.view.Display
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.util.concurrent.Executors
+          import kotlin.math.abs
+
+          class TapService : AccessibilityService() {
+
+              companion object {
+                  var instance: TapService? = null
+              }
+
+              private lateinit var wm: WindowManager
+              private val uiHandler = Handler(Looper.getMainLooper())
+              private var root: LinearLayout? = null
+              private var panel: MaxHeightScrollView? = null
+              private var list: LinearLayout? = null
+              private var recordView: FrameLayout? = null
+              private val worker = Executors.newSingleThreadExecutor()
+              private var eyesOn = false
+              private var debugView: DebugView? = null
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  instance = this
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+              override fun onInterrupt() {}
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  stopEyes()
+                  hideBubble()
+                  instance = null
+                  return super.onUnbind(intent)
+              }
+
+              // ---------- helpers ----------
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun roundedBg(color: Int, radius: Float): GradientDrawable {
+                  val d = GradientDrawable()
+                  d.setColor(color)
+                  d.cornerRadius = radius
+                  return d
+              }
+
+              // returns (long side, short side) of the screen in pixels
+              @Suppress("DEPRECATION")
+              private fun screenSize(): Pair<Float, Float> {
+                  val dm = DisplayMetrics()
+                  wm.defaultDisplay.getRealMetrics(dm)
+                  val a = dm.widthPixels.toFloat()
+                  val b = dm.heightPixels.toFloat()
+                  return Pair(maxOf(a, b), minOf(a, b))
+              }
+
+              private fun currentLayout(): Layout {
+                  val s = screenSize()
+                  return LayoutStore.load(this, s.first, s.second)
+              }
+
+              private fun addFullOverlay(v: View) {
+                  val p = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  wm.addView(v, p)
+              }
+
+              private fun removeOverlay(v: View?) {
+                  if (v != null) {
+                      try {
+                          wm.removeView(v)
+                      } catch (e: Exception) {
+                      }
+                  }
+              }
+
+              // ---------- floating bubble ----------
+
+              fun showBubble() {
+                  if (root != null) {
+                      root?.visibility = View.VISIBLE
+                      return
+                  }
+
+                  val r = LinearLayout(this)
+                  r.orientation = LinearLayout.VERTICAL
+
+                  val bubble = TextView(this)
+                  bubble.text = "AI"
+                  bubble.setTextColor(Color.WHITE)
+                  bubble.textSize = 16f
+                  bubble.setTypeface(null, Typeface.BOLD)
+                  bubble.gravity = Gravity.CENTER
+                  val oval = GradientDrawable()
+                  oval.shape = GradientDrawable.OVAL
+                  oval.setColor(0xCC1E88E5.toInt())
+                  bubble.background = oval
+                  bubble.layoutParams = LinearLayout.LayoutParams(dp(52), dp(52))
+
+                  val sc = MaxHeightScrollView(this, (screenSize().second * 0.6f).toInt())
+                  sc.visibility = View.GONE
+                  sc.background = roundedBg(0xEE202124.toInt(), dp(12).toFloat())
+                  val l = LinearLayout(this)
+                  l.orientation = LinearLayout.VERTICAL
+                  l.minimumWidth = dp(200)
+                  l.setPadding(dp(6), dp(6), dp(6), dp(6))
+                  sc.addView(l)
+
+                  r.addView(bubble)
+                  val lp = LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.WRAP_CONTENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT
+                  )
+                  lp.topMargin = dp(6)
+                  r.addView(sc, lp)
+
+                  val p = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  p.gravity = Gravity.TOP or Gravity.START
+                  p.x = dp(8)
+                  p.y = dp(100)
+
+                  var startX = 0
+                  var startY = 0
+                  var touchX = 0f
+                  var touchY = 0f
+                  var moved = false
+                  bubble.setOnTouchListener { _, e ->
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              startX = p.x
+                              startY = p.y
+                              touchX = e.rawX
+                              touchY = e.rawY
+                              moved = false
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = (e.rawX - touchX).toInt()
+                              val dy = (e.rawY - touchY).toInt()
+                              if (abs(dx) > dp(6) || abs(dy) > dp(6)) moved = true
+                              if (moved) {
+                                  p.x = startX + dx
+                                  p.y = startY + dy
+                                  wm.updateViewLayout(r, p)
+                              }
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              if (!moved) togglePanel()
+                          }
+                      }
+                      true
+                  }
+
+                  root = r
+                  panel = sc
+                  list = l
+                  wm.addView(r, p)
+              }
+
+              private fun hideBubble() {
+                  stopEyes()
+                  removeOverlay(root)
+                  root = null
+                  panel = null
+                  list = null
+              }
+
+              private fun togglePanel() {
+                  val sc = panel ?: return
+                  if (sc.visibility == View.VISIBLE) {
+                      sc.visibility = View.GONE
+                  } else {
+                      refreshPanel()
+                      sc.visibility = View.VISIBLE
+                  }
+              }
+
+              private fun item(label: String, onClick: () -> Unit): TextView {
+                  val t = TextView(this)
+                  t.text = label
+                  t.setTextColor(Color.WHITE)
+                  t.textSize = 15f
+                  t.setPadding(dp(12), dp(10), dp(12), dp(10))
+                  t.setOnClickListener { onClick() }
+                  return t
+              }
+
+              private fun header(label: String): TextView {
+                  val t = TextView(this)
+                  t.text = label
+                  t.setTextColor(0xFF90CAF9.toInt())
+                  t.textSize = 12f
+                  t.setPadding(dp(12), dp(12), dp(12), dp(2))
+                  return t
+              }
+
+              private fun addCombo(l: LinearLayout, c: Combo) {
+                  l.addView(item("▶ " + c.name) {
+                      panel?.visibility = View.GONE
+                      play(c)
+                  })
+              }
+
+              private fun refreshPanel() {
+                  val l = list ?: return
+                  l.removeAllViews()
+
+                  val facing = FacingStore.get(this)
+                  val names = arrayOf("→ right", "← left", "↑ up", "↓ down")
+                  l.addView(item("Player faces: " + names[facing] + "  (tap to change)") {
+                      FacingStore.set(this, (facing + 1) % 4)
+                      refreshPanel()
+                  })
+                  l.addView(item("● Record new combo") { startRecording() })
+                  l.addView(item("⚙ Calibrate buttons (optional)") { startCalibration() })
+                  l.addView(item(if (eyesOn) "Eyes: ON  (tap to turn off)" else "Eyes: OFF  (tap to turn on)") {
+                      panel?.visibility = View.GONE
+                      if (eyesOn) stopEyes() else startEyes()
+                  })
+                  l.addView(item("Pick team colours") { startColorPick() })
+                  if (LayoutStore.isCustom(this)) {
+                      l.addView(item("↺ Use default button positions") {
+                          LayoutStore.reset(this)
+                          refreshPanel()
+                      })
+                  }
+
+                  val lay = currentLayout()
+                  l.addView(header("PASS & SHOOT"))
+                  for (c in Presets.basics(lay, facing)) addCombo(l, c)
+
+                  l.addView(header("SKILL MOVES"))
+                  for (c in Presets.skills(lay, facing)) addCombo(l, c)
+
+                  l.addView(header("MY COMBOS"))
+                  val mine = ComboStore.load(this)
+                  if (mine.isEmpty()) {
+                      val t = TextView(this)
+                      t.text = "No saved combos yet"
+                      t.setTextColor(0xFF9E9E9E.toInt())
+                      t.textSize = 13f
+                      t.setPadding(dp(12), dp(6), dp(12), dp(6))
+                      l.addView(t)
+                  }
+                  for (c in mine) addCombo(l, c)
+
+                  l.addView(item("✕ Hide bubble") { hideBubble() })
+              }
+
+              // ---------- playing a combo ----------
+
+              private fun makeStroke(s: Step, start: Long): GestureDescription.StrokeDescription {
+                  val path = Path()
+                  path.moveTo(s.x1, s.y1)
+                  if (!s.cx.isNaN() && !s.cy.isNaN()) {
+                      path.quadTo(s.cx, s.cy, s.x2, s.y2)
+                  } else if (s.x1 != s.x2 || s.y1 != s.y2) {
+                      path.lineTo(s.x2, s.y2)
+                  }
+                  return GestureDescription.StrokeDescription(path, start, s.duration.coerceAtLeast(1L))
+              }
+
+              private fun play(c: Combo) {
+                  val steps = c.steps.sortedBy { it.at }
+                  val chunk = 18
+                  var i = 0
+                  while (i < steps.size) {
+                      val part = steps.subList(i, minOf(i + chunk, steps.size))
+                      val base = part[0].at
+                      val builder = GestureDescription.Builder()
+                      for (s in part) {
+                          builder.addStroke(makeStroke(s, s.at - base))
+                      }
+                      val gesture = builder.build()
+                      uiHandler.postDelayed({ dispatchGesture(gesture, null, null) }, 150L + base)
+                      i += chunk
+                  }
+              }
+
+              // ---------- recording a combo ----------
+
+              private fun startRecording() {
+                  panel?.visibility = View.GONE
+                  root?.visibility = View.INVISIBLE
+
+                  val ctx: TapService = this
+                  val steps = mutableListOf<Step>()
+                  var t0 = -1L
+                  var downT = 0L
+                  var sx = 0f
+                  var sy = 0f
+
+                  val rv = object : FrameLayout(ctx) {
+                      override fun onTouchEvent(e: MotionEvent): Boolean {
+                          when (e.actionMasked) {
+                              MotionEvent.ACTION_DOWN -> {
+                                  downT = SystemClock.uptimeMillis()
+                                  if (t0 < 0L) t0 = downT
+                                  sx = e.rawX
+                                  sy = e.rawY
+                              }
+                              MotionEvent.ACTION_UP -> {
+                                  val up = SystemClock.uptimeMillis()
+                                  val dur = (up - downT).coerceAtLeast(40L)
+                                  steps.add(Step(downT - t0, sx, sy, e.rawX, e.rawY, dur))
+                              }
+                          }
+                          return true
+                      }
+                  }
+                  rv.setBackgroundColor(0x44000000)
+
+                  val done = TextView(ctx)
+                  done.text = "■ STOP & SAVE  (recording...)"
+                  done.setTextColor(Color.WHITE)
+                  done.textSize = 15f
+                  done.setTypeface(null, Typeface.BOLD)
+                  done.setPadding(dp(18), dp(12), dp(18), dp(12))
+                  done.background = roundedBg(0xFFE53935.toInt(), dp(24).toFloat())
+                  done.setOnClickListener { finishRecording(steps) }
+
+                  val dlp = FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.WRAP_CONTENT,
+                      FrameLayout.LayoutParams.WRAP_CONTENT,
+                      Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                  )
+                  dlp.topMargin = dp(16)
+                  rv.addView(done, dlp)
+
+                  recordView = rv
+                  addFullOverlay(rv)
+              }
+
+              private fun finishRecording(steps: List<Step>) {
+                  removeOverlay(recordView)
+                  recordView = null
+                  root?.visibility = View.VISIBLE
+
+                  if (steps.isEmpty()) {
+                      Toast.makeText(this, "Nothing recorded", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val combos = ComboStore.load(this)
+                  val name = "Combo " + (combos.size + 1)
+                  combos.add(Combo(name, steps.toList()))
+                  ComboStore.save(this, combos)
+                  Toast.makeText(this, "Saved: " + name, Toast.LENGTH_SHORT).show()
+              }
+
+              // ---------- eyes (screen reading) ----------
+
+              private fun restoreAlpha() {
+                  root?.alpha = 1f
+                  debugView?.alpha = 1f
+              }
+
+              // Takes a screenshot (needs Android 11+). onPixels runs on a background thread,
+              // onFail runs on the main thread.
+              private fun grabFrame(onPixels: (IntArray, Int, Int) -> Unit, onFail: () -> Unit) {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                      onFail()
+                      return
+                  }
+                  root?.alpha = 0f
+                  debugView?.alpha = 0f
+                  uiHandler.postDelayed({
+                      takeScreenshot(
+                          Display.DEFAULT_DISPLAY,
+                          worker,
+                          object : AccessibilityService.TakeScreenshotCallback {
+                              override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                                  var pixels: IntArray? = null
+                                  var w = 0
+                                  var h = 0
+                                  try {
+                                      val hb = result.hardwareBuffer
+                                      val hw = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
+                                      if (hw != null) {
+                                          val bmp = hw.copy(Bitmap.Config.ARGB_8888, false)
+                                          if (bmp != null) {
+                                              w = bmp.width
+                                              h = bmp.height
+                                              val arr = IntArray(w * h)
+                                              bmp.getPixels(arr, 0, w, 0, 0, w, h)
+                                              pixels = arr
+                                              bmp.recycle()
+                                          }
+                                          hw.recycle()
+                                      }
+                                      hb.close()
+                                  } catch (e: Exception) {
+                                  }
+                                  uiHandler.post { restoreAlpha() }
+                                  val got = pixels
+                                  if (got != null) {
+                                      onPixels(got, w, h)
+                                  } else {
+                                      uiHandler.post { onFail() }
+                                  }
+                              }
+
+                              override fun onFailure(errorCode: Int) {
+                                  uiHandler.post {
+                                      restoreAlpha()
+                                      onFail()
+                                  }
+                              }
+                          }
+                      )
+                  }, 45L)
+              }
+
+              private fun startEyes() {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                      Toast.makeText(this, "Eyes need Android 11 or newer", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  if (eyesOn) return
+                  val dv = DebugView(this)
+                  val p = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  wm.addView(dv, p)
+                  debugView = dv
+                  eyesOn = true
+                  eyesTick()
+              }
+
+              private fun stopEyes() {
+                  eyesOn = false
+                  removeOverlay(debugView)
+                  debugView = null
+              }
+
+              private fun eyesTick() {
+                  if (!eyesOn) return
+                  val mate = VisionStore.mate(this)
+                  val opp = VisionStore.opp(this)
+                  grabFrame({ px, w, h ->
+                      val det = Vision.analyze(px, w, h, mate, opp)
+                      uiHandler.post {
+                          val dv = debugView
+                          if (dv != null) {
+                              dv.det = det
+                              dv.status = "Me: " + (if (det.me != null) "yes" else "no") +
+                                  "   Ball: " + (if (det.ball != null) "yes" else "no") +
+                                  "   Mates: " + det.mates.size +
+                                  "   Opp: " + det.opps.size +
+                                  "   Unsure: " + det.others.size
+                              dv.invalidate()
+                          }
+                          uiHandler.postDelayed({ eyesTick() }, 120L)
+                      }
+                  }, {
+                      val dv = debugView
+                      if (dv != null) {
+                          dv.status = "No screenshot (needs Android 11+)"
+                          dv.invalidate()
+                      }
+                      uiHandler.postDelayed({ eyesTick() }, 200L)
+                  })
+              }
+
+              private fun grabColor(x: Float, y: Float, cb: (Int?) -> Unit) {
+                  grabFrame({ px, w, h ->
+                      val c = Vision.sampleColor(px, w, h, x.toInt(), y.toInt(), (h * 0.045f).toInt())
+                      uiHandler.post { cb(c) }
+                  }, {
+                      cb(null)
+                  })
+              }
+
+              private fun startColorPick() {
+                  panel?.visibility = View.GONE
+                  val wasOn = eyesOn
+                  if (wasOn) stopEyes()
+                  root?.visibility = View.INVISIBLE
+                  captureTap("Step 1 of 2: at kick-off (players standing still), TAP a TEAMMATE's shirt") { x1, y1 ->
+                      grabColor(x1, y1) { c1 ->
+                          captureTap("Step 2 of 2: TAP an OPPONENT's shirt") { x2, y2 ->
+                              grabColor(x2, y2) { c2 ->
+                                  root?.visibility = View.VISIBLE
+                                  if (c1 == null || c2 == null) {
+                                      Toast.makeText(this, "Could not read the colours. Try again.", Toast.LENGTH_LONG).show()
+                                  } else {
+                                      VisionStore.save(this, c1, c2)
+                                      Toast.makeText(this, "Team colours saved", Toast.LENGTH_LONG).show()
+                                  }
+                                  if (wasOn) startEyes()
+                              }
+                          }
+                      }
+                  }
+              }
+
+              // ---------- calibration (optional) ----------
+
+              private fun captureTap(prompt: String, onResult: (Float, Float) -> Unit) {
+                  val ctx: TapService = this
+                  val rv = object : FrameLayout(ctx) {
+                      override fun onTouchEvent(e: MotionEvent): Boolean {
+                          if (e.actionMasked == MotionEvent.ACTION_UP) {
+                              val x = e.rawX
+                              val y = e.rawY
+                              val self: View = this
+                              uiHandler.post {
+                                  removeOverlay(self)
+                                  onResult(x, y)
+                              }
+                          }
+                          return true
+                      }
+                  }
+                  rv.setBackgroundColor(0x66000000)
+
+                  val label = TextView(ctx)
+                  label.text = prompt
+                  label.setTextColor(Color.WHITE)
+                  label.textSize = 17f
+                  label.setTypeface(null, Typeface.BOLD)
+                  label.gravity = Gravity.CENTER
+                  label.setPadding(dp(20), dp(14), dp(20), dp(14))
+                  label.background = roundedBg(0xEE1E88E5.toInt(), dp(16).toFloat())
+                  val llp = FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.WRAP_CONTENT,
+                      FrameLayout.LayoutParams.WRAP_CONTENT,
+                      Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                  )
+                  llp.topMargin = dp(16)
+                  rv.addView(label, llp)
+                  addFullOverlay(rv)
+              }
+
+              private fun startCalibration() {
+                  panel?.visibility = View.GONE
+                  root?.visibility = View.INVISIBLE
+                  val h = screenSize().second
+                  captureTap("Step 1 of 5: TAP the middle of the LEFT slide area (where your left thumb rests)") { lx, ly ->
+                      captureTap("Step 2 of 5: TAP the DASH button") { dx, dy ->
+                          captureTap("Step 3 of 5: TAP the PASS button") { px, py ->
+                              captureTap("Step 4 of 5: TAP the SHOOT button") { qx, qy ->
+                                  captureTap("Step 5 of 5: TAP the THROUGH button") { tx, ty ->
+                                      LayoutStore.save(this, Layout(lx, ly, dx, dy, px, py, qx, qy, tx, ty, h))
+                                      root?.visibility = View.VISIBLE
+                                      Toast.makeText(this, "Saved your button positions", Toast.LENGTH_LONG).show()
+                                  }
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+          GAMEAI_EOF
+          mkdir -p 'app/src/main/java/com/gameai/helper'
+          cat > 'app/src/main/java/com/gameai/helper/MainActivity.kt' <<'GAMEAI_EOF'
+          package com.gameai.helper
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private lateinit var content: LinearLayout
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val sv = ScrollView(this)
+                  sv.setBackgroundColor(0xFF121212.toInt())
+                  content = LinearLayout(this)
+                  content.orientation = LinearLayout.VERTICAL
+                  content.setPadding(dp(20), dp(40), dp(20), dp(30))
+                  sv.addView(content)
+                  setContentView(sv)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  build()
+              }
+
+              private fun text(s: String, size: Float, color: Int): TextView {
+                  val t = TextView(this)
+                  t.text = s
+                  t.textSize = size
+                  t.setTextColor(color)
+                  return t
+              }
+
+              private fun button(label: String, color: Int, onClick: () -> Unit): TextView {
+                  val t = TextView(this)
+                  t.text = label
+                  t.textSize = 17f
+                  t.setTextColor(Color.WHITE)
+                  t.gravity = android.view.Gravity.CENTER
+                  t.setPadding(dp(16), dp(16), dp(16), dp(16))
+                  val d = GradientDrawable()
+                  d.setColor(color)
+                  d.cornerRadius = dp(14).toFloat()
+                  t.background = d
+                  val lp = LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT
+                  )
+                  lp.topMargin = dp(12)
+                  t.layoutParams = lp
+                  t.setOnClickListener { onClick() }
+                  return t
+              }
+
+              private fun build() {
+                  content.removeAllViews()
+                  content.addView(text("Game AI", 30f, Color.WHITE))
+
+                  val on = TapService.instance != null
+                  val status = if (on) "Service is ON - ready" else "Service is OFF - turn on \"Game AI\" in Accessibility settings"
+                  val st = text(status, 14f, if (on) 0xFF66BB6A.toInt() else 0xFFFFA726.toInt())
+                  st.setPadding(0, dp(8), 0, dp(8))
+                  content.addView(st)
+
+                  content.addView(button("START AI", 0xFF1E88E5.toInt()) {
+                      val s = TapService.instance
+                      if (s == null) {
+                          Toast.makeText(this, "Turn on Game AI in Accessibility first", Toast.LENGTH_LONG).show()
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      } else {
+                          s.showBubble()
+                          moveTaskToBack(true)
+                      }
+                  })
+
+                  content.addView(button("Open Accessibility settings", 0xFF424242.toInt()) {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  })
+
+                  val head = text("My combos", 20f, Color.WHITE)
+                  head.setPadding(0, dp(28), 0, dp(4))
+                  content.addView(head)
+                  content.addView(text("Record combos with the floating button, inside your game. Tap a combo here to rename or delete it.", 13f, 0xFF9E9E9E.toInt()))
+
+                  val combos = ComboStore.load(this)
+                  if (combos.isEmpty()) {
+                      val e = text("No combos yet", 15f, 0xFF757575.toInt())
+                      e.setPadding(0, dp(16), 0, 0)
+                      content.addView(e)
+                  }
+                  for (c in combos) {
+                      val row = text(c.name + "   (" + c.steps.size + " steps)", 17f, Color.WHITE)
+                      row.setPadding(dp(14), dp(16), dp(14), dp(16))
+                      val d = GradientDrawable()
+                      d.setColor(0xFF1E1E1E.toInt())
+                      d.cornerRadius = dp(10).toFloat()
+                      row.background = d
+                      val lp = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT,
+                          LinearLayout.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.topMargin = dp(10)
+                      row.layoutParams = lp
+                      row.setOnClickListener { options(c) }
+                      content.addView(row)
+                  }
+              }
+
+              private fun options(c: Combo) {
+                  AlertDialog.Builder(this)
+                      .setTitle(c.name)
+                      .setItems(arrayOf("Rename", "Delete")) { _, which ->
+                          if (which == 0) rename(c) else delete(c)
+                      }
+                      .show()
+              }
+
+              private fun rename(c: Combo) {
+                  val et = EditText(this)
+                  et.setText(c.name)
+                  AlertDialog.Builder(this)
+                      .setTitle("Rename combo")
+                      .setView(et)
+                      .setPositiveButton("Save") { _, _ ->
+                          val all = ComboStore.load(this)
+                          val i = all.indexOfFirst { it.name == c.name }
+                          val n = et.text.toString().trim()
+                          if (i >= 0 && n.isNotEmpty()) {
+                              all[i].name = n
+                              ComboStore.save(this, all)
+                          }
+                          build()
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              private fun delete(c: Combo) {
+                  val all = ComboStore.load(this)
+                  val i = all.indexOfFirst { it.name == c.name }
+                  if (i >= 0) {
+                      all.removeAt(i)
+                      ComboStore.save(this, all)
+                  }
+                  build()
+              }
+          }
+          GAMEAI_EOF
+          mkdir -p 'app/src/main/java/com/gameai/helper'
+          cat > 'app/src/main/java/com/gameai/helper/Layouts.kt' <<'GAMEAI_EOF'
+          package com.gameai.helper
+
+          import android.content.Context
+
+          data class Layout(
+              val leftX: Float,
+              val leftY: Float,
+              val dashX: Float,
+              val dashY: Float,
+              val passX: Float,
+              val passY: Float,
+              val shootX: Float,
+              val shootY: Float,
+              val throughX: Float,
+              val throughY: Float,
+              val h: Float
+          )
+
+          object LayoutStore {
+              private const val PREFS = "layout"
+
+              // Button positions measured from the eFootball Classic layout (landscape).
+              fun defaultLayout(w: Float, h: Float): Layout = Layout(
+                  0.255f * w, 0.60f * h,
+                  0.834f * w, 0.847f * h,
+                  0.716f * w, 0.863f * h,
+                  0.842f * w, 0.588f * h,
+                  0.741f * w, 0.643f * h,
+                  h
+              )
+
+              fun isCustom(ctx: Context): Boolean =
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("custom", false)
+
+              fun load(ctx: Context, w: Float, h: Float): Layout {
+                  val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  if (!p.getBoolean("custom", false)) return defaultLayout(w, h)
+                  return Layout(
+                      p.getFloat("leftX", 0f), p.getFloat("leftY", 0f),
+                      p.getFloat("dashX", 0f), p.getFloat("dashY", 0f),
+                      p.getFloat("passX", 0f), p.getFloat("passY", 0f),
+                      p.getFloat("shootX", 0f), p.getFloat("shootY", 0f),
+                      p.getFloat("throughX", 0f), p.getFloat("throughY", 0f),
+                      h
+                  )
+              }
+
+              fun save(ctx: Context, l: Layout) {
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putBoolean("custom", true)
+                      .putFloat("leftX", l.leftX).putFloat("leftY", l.leftY)
+                      .putFloat("dashX", l.dashX).putFloat("dashY", l.dashY)
+                      .putFloat("passX", l.passX).putFloat("passY", l.passY)
+                      .putFloat("shootX", l.shootX).putFloat("shootY", l.shootY)
+                      .putFloat("throughX", l.throughX).putFloat("throughY", l.throughY)
+                      .apply()
+              }
+
+              fun reset(ctx: Context) {
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
+              }
+          }
+
+          object FacingStore {
+              private const val PREFS = "settings"
+
+              // 0 = right, 1 = left, 2 = up, 3 = down
+              fun get(ctx: Context): Int =
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt("facing", 0)
+
+              fun set(ctx: Context, v: Int) {
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt("facing", v).apply()
+              }
+          }
+
+          object Presets {
+              private fun dirX(f: Int): Float = when (f) {
+                  0 -> 1f
+                  1 -> -1f
+                  else -> 0f
+              }
+
+              private fun dirY(f: Int): Float = when (f) {
+                  2 -> -1f
+                  3 -> 1f
+                  else -> 0f
+              }
+
+              private fun tap(x: Float, y: Float, at: Long, dur: Long = 60L): Step =
+                  Step(at, x, y, x, y, dur)
+
+              private fun slide(x: Float, y: Float, dx: Float, dy: Float, len: Float, at: Long, dur: Long): Step =
+                  Step(at, x, y, x + dx * len, y + dy * len, dur)
+
+              fun basics(l: Layout, facing: Int): List<Combo> {
+                  val fx = dirX(facing)
+                  val fy = dirY(facing)
+                  val d = l.h * 0.13f
+                  val big = l.h * 0.20f
+                  return listOf(
+                      Combo("Pass", listOf(tap(l.passX, l.passY, 0L))),
+                      Combo("Through pass", listOf(tap(l.throughX, l.throughY, 0L))),
+                      Combo("Cross (flick Pass up)", listOf(slide(l.passX, l.passY, 0f, -1f, d, 0L, 100L))),
+                      Combo("Shoot", listOf(tap(l.shootX, l.shootY, 0L))),
+                      Combo("Stunning shot (flick right)", listOf(slide(l.shootX, l.shootY, 1f, 0f, d, 0L, 100L))),
+                      Combo("Stunning shot (flick left)", listOf(slide(l.shootX, l.shootY, -1f, 0f, d, 0L, 100L))),
+                      Combo("Chip shot (flick up)", listOf(slide(l.shootX, l.shootY, 0f, -1f, d, 0L, 100L))),
+                      Combo("Controlled shot (flick down)", listOf(slide(l.shootX, l.shootY, 0f, 1f, d, 0L, 100L))),
+                      Combo(
+                          "Sprint forward",
+                          listOf(
+                              tap(l.dashX, l.dashY, 0L, 1600L),
+                              slide(l.leftX, l.leftY, fx, fy, big, 0L, 1500L)
+                          )
+                      ),
+                      Combo(
+                          "Sprint + Shoot",
+                          listOf(
+                              tap(l.dashX, l.dashY, 0L, 1300L),
+                              slide(l.leftX, l.leftY, fx, fy, big, 0L, 1200L),
+                              tap(l.shootX, l.shootY, 1250L)
+                          )
+                      ),
+                      Combo(
+                          "Sprint + Pass",
+                          listOf(
+                              tap(l.dashX, l.dashY, 0L, 1300L),
+                              slide(l.leftX, l.leftY, fx, fy, big, 0L, 1200L),
+                              tap(l.passX, l.passY, 1250L)
+                          )
+                      )
+                  )
+              }
+
+              fun skills(l: Layout, facing: Int): List<Combo> {
+                  val fx = dirX(facing)
+                  val fy = dirY(facing)
+                  // sideways direction (90 degrees from the facing direction)
+                  val sx = -fy
+                  val sy = fx
+                  val d = l.h * 0.13f
+                  val big = l.h * 0.20f
+                  val r = l.h * 0.09f
+                  val k = 0.7071f
+                  // 45 degrees and 135 degrees from the facing direction
+                  val ax = (fx + sx) * k
+                  val ay = (fy + sy) * k
+                  val bx = (-fx + sx) * k
+                  val by = (-fy + sy) * k
+
+                  fun dash(dx: Float, dy: Float, at: Long): Step =
+                      slide(l.dashX, l.dashY, dx, dy, d, at, 150L)
+
+                  fun left(dx: Float, dy: Float, at: Long): Step =
+                      slide(l.leftX, l.leftY, dx, dy, big, at, 160L)
+
+                  fun tapDash(at: Long): Step = tap(l.dashX, l.dashY, at)
+
+                  return listOf(
+                      Combo("Marseille Turn", listOf(dash(fx, fy, 0L), left(sx, sy, 120L))),
+                      Combo("Double Touch", listOf(dash(sx, sy, 0L), left(fx, fy, 120L))),
+                      Combo("Draw and Open (L Feint)", listOf(dash(-fx, -fy, 0L), left(sx, sy, 120L))),
+                      Combo("Draw and Close (Scotch)", listOf(dash(-fx, -fy, 0L), left(fx, fy, 120L))),
+                      Combo("Flip Flap", listOf(tapDash(0L), left(ax, ay, 90L))),
+                      Combo("Chop Turn", listOf(tapDash(0L), left(sx, sy, 90L))),
+                      Combo("Step-over", listOf(dash(fx, fy, 0L), left(bx, by, 120L))),
+                      Combo(
+                          "Scissors Feint",
+                          listOf(
+                              Step(
+                                  0L,
+                                  l.dashX + sx * r, l.dashY + sy * r,
+                                  l.dashX - sx * r, l.dashY - sy * r,
+                                  260L,
+                                  l.dashX + fx * 2f * r, l.dashY + fy * 2f * r
+                              )
+                          )
+                      ),
+                      Combo(
+                          "Body Feint",
+                          listOf(
+                              Step(
+                                  0L,
+                                  l.dashX + sx * r, l.dashY + sy * r,
+                                  l.dashX - sx * r, l.dashY - sy * r,
+                                  260L,
+                                  l.dashX - fx * 2f * r, l.dashY - fy * 2f * r
+                              )
+                          )
+                      ),
+                      Combo(
+                          "Rainbow Flick",
+                          listOf(
+                              tap(l.dashX, l.dashY, 0L, 50L),
+                              tap(l.dashX, l.dashY, 130L, 50L),
+                              tap(l.dashX, l.dashY, 260L, 50L)
+                          )
+                      ),
+                      Combo(
+                          "Sharp Touch",
+                          listOf(tap(l.dashX, l.dashY, 0L, 500L), left(fx, fy, 150L))
+                      ),
+                      Combo(
+                          "Quick Stop",
+                          listOf(tap(l.leftX, l.leftY, 0L, 50L), tap(l.leftX, l.leftY, 130L, 50L))
+                      )
+                  )
+              }
+          }
+          GAMEAI_EOF
+          mkdir -p 'app/src/main/java/com/gameai/helper'
+          cat > 'app/src/main/java/com/gameai/helper/Vision.kt' <<'GAMEAI_EOF'
+          package com.gameai.helper
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.view.View
+          import kotlin.math.abs
+
+          data class Obj(val x: Float, val y: Float, val w: Float, val h: Float)
+
+          data class Detection(
+              val me: Obj?,
+              val ball: Obj?,
+              val mates: List<Obj>,
+              val opps: List<Obj>,
+              val others: List<Obj>
+          )
+
+          object VisionStore {
+              private const val PREFS = "vision"
+
+              fun mate(ctx: Context): Int? {
+                  val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  return if (p.getBoolean("ok", false)) p.getInt("mate", 0) else null
+              }
+
+              fun opp(ctx: Context): Int? {
+                  val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  return if (p.getBoolean("ok", false)) p.getInt("opp", 0) else null
+              }
+
+              fun save(ctx: Context, mate: Int, opp: Int) {
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                      .putBoolean("ok", true)
+                      .putInt("mate", mate)
+                      .putInt("opp", opp)
+                      .apply()
+              }
+          }
+
+          object Vision {
+              private const val STEP = 2
+              private const val GREEN = 3
+              private const val BLOB = 7
+
+              // Grass in light, shade and deep shadow (green is the strongest channel, blue is low).
+              private fun isGreen(r: Int, g: Int, b: Int): Boolean =
+                  g > 22 && g >= r - 8 && g > b + 14
+
+              // Most common non-grass colour around a point (used to learn a team's shirt colour).
+              fun sampleColor(px: IntArray, w: Int, h: Int, cx: Int, cy: Int, radius: Int): Int? {
+                  val counts = IntArray(512)
+                  val sumR = IntArray(512)
+                  val sumG = IntArray(512)
+                  val sumB = IntArray(512)
+                  var total = 0
+                  val y0 = maxOf(0, cy - radius)
+                  val y1 = minOf(h - 1, cy + radius)
+                  val x0 = maxOf(0, cx - radius)
+                  val x1 = minOf(w - 1, cx + radius)
+                  for (y in y0..y1) {
+                      for (x in x0..x1) {
+                          val dx = x - cx
+                          val dy = y - cy
+                          if (dx * dx + dy * dy > radius * radius) continue
+                          val c = px[y * w + x]
+                          val r = (c shr 16) and 255
+                          val g = (c shr 8) and 255
+                          val b = c and 255
+                          if (isGreen(r, g, b)) continue
+                          val bin = ((r shr 5) shl 6) or ((g shr 5) shl 3) or (b shr 5)
+                          counts[bin]++
+                          sumR[bin] += r
+                          sumG[bin] += g
+                          sumB[bin] += b
+                          total++
+                      }
+                  }
+                  if (total < 10) return null
+                  var best = 0
+                  for (i in 1 until 512) {
+                      if (counts[i] > counts[best]) best = i
+                  }
+                  val n = counts[best]
+                  if (n == 0) return null
+                  return (0xFF shl 24) or ((sumR[best] / n) shl 16) or ((sumG[best] / n) shl 8) or (sumB[best] / n)
+              }
+
+              // Finds blobs of one class. Each result is [minX, minY, maxX, maxY, area] in grid cells.
+              private fun components(
+                  cls: ByteArray, gw: Int, gh: Int, target: Int, minArea: Int, maxArea: Int
+              ): List<IntArray> {
+                  val seen = BooleanArray(gw * gh)
+                  val stack = IntArray(gw * gh)
+                  val out = ArrayList<IntArray>()
+                  val t = target.toByte()
+                  for (start in 0 until gw * gh) {
+                      if (seen[start] || cls[start] != t) continue
+                      var sp = 0
+                      stack[sp] = start
+                      sp++
+                      seen[start] = true
+                      var minX = gw
+                      var maxX = 0
+                      var minY = gh
+                      var maxY = 0
+                      var area = 0
+                      while (sp > 0) {
+                          sp--
+                          val cur = stack[sp]
+                          val cx = cur % gw
+                          val cy = cur / gw
+                          area++
+                          if (cx < minX) minX = cx
+                          if (cx > maxX) maxX = cx
+                          if (cy < minY) minY = cy
+                          if (cy > maxY) maxY = cy
+                          if (cx > 0) {
+                              val n = cur - 1
+                              if (!seen[n] && cls[n] == t) {
+                                  seen[n] = true
+                                  stack[sp] = n
+                                  sp++
+                              }
+                          }
+                          if (cx < gw - 1) {
+                              val n = cur + 1
+                              if (!seen[n] && cls[n] == t) {
+                                  seen[n] = true
+                                  stack[sp] = n
+                                  sp++
+                              }
+                          }
+                          if (cy > 0) {
+                              val n = cur - gw
+                              if (!seen[n] && cls[n] == t) {
+                                  seen[n] = true
+                                  stack[sp] = n
+                                  sp++
+                              }
+                          }
+                          if (cy < gh - 1) {
+                              val n = cur + gw
+                              if (!seen[n] && cls[n] == t) {
+                                  seen[n] = true
+                                  stack[sp] = n
+                                  sp++
+                              }
+                          }
+                      }
+                      if (area >= minArea && area <= maxArea) {
+                          out.add(intArrayOf(minX, minY, maxX, maxY, area))
+                      }
+                  }
+                  return out
+              }
+
+              // Removes thin things (pitch lines, text) from a mask.
+              private fun erode(src: BooleanArray, gw: Int, gh: Int): BooleanArray {
+                  val out = BooleanArray(gw * gh)
+                  for (y in 1 until gh - 1) {
+                      for (x in 1 until gw - 1) {
+                          val i = y * gw + x
+                          if (src[i] && src[i - 1] && src[i + 1] && src[i - gw] && src[i + gw] &&
+                              src[i - gw - 1] && src[i - gw + 1] && src[i + gw - 1] && src[i + gw + 1]
+                          ) {
+                              out[i] = true
+                          }
+                      }
+                  }
+                  return out
+              }
+
+              private fun dilate(src: BooleanArray, gw: Int, gh: Int): BooleanArray {
+                  val out = BooleanArray(gw * gh)
+                  for (y in 0 until gh) {
+                      for (x in 0 until gw) {
+                          if (src[y * gw + x]) {
+                              for (dy in -1..1) {
+                                  for (dx in -1..1) {
+                                      val yy = y + dy
+                                      val xx = x + dx
+                                      if (xx >= 0 && xx < gw && yy >= 0 && yy < gh) {
+                                          out[yy * gw + xx] = true
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  return out
+              }
+
+              // How much of the border around a blob is grass (objects on the pitch are surrounded by grass).
+              private fun greenRatio(cls: ByteArray, gw: Int, gh: Int, c: IntArray, pad: Int): Float {
+                  var total = 0
+                  var green = 0
+                  val x0 = c[0] - pad
+                  val y0 = c[1] - pad
+                  val x1 = c[2] + pad
+                  val y1 = c[3] + pad
+                  for (x in x0..x1) {
+                      for (k in 0..1) {
+                          val y = if (k == 0) y0 else y1
+                          if (x >= 0 && x < gw && y >= 0 && y < gh) {
+                              total++
+                              if (cls[y * gw + x].toInt() == GREEN) green++
+                          }
+                      }
+                  }
+                  for (y in y0..y1) {
+                      for (k in 0..1) {
+                          val x = if (k == 0) x0 else x1
+                          if (x >= 0 && x < gw && y >= 0 && y < gh) {
+                              total++
+                              if (cls[y * gw + x].toInt() == GREEN) green++
+                          }
+                      }
+                  }
+                  return if (total == 0) 0f else green.toFloat() / total
+              }
+
+              private fun obj(c: IntArray, grow: Float): Obj = Obj(
+                  (c[0] + c[2] + 1) * STEP / 2f,
+                  (c[1] + c[3] + 1) * STEP / 2f,
+                  (c[2] - c[0] + 1) * STEP + grow,
+                  (c[3] - c[1] + 1) * STEP + grow
+              )
+
+              fun analyze(px: IntArray, w: Int, h: Int, mate: Int?, opp: Int?): Detection {
+                  val gw = w / STEP
+                  val gh = h / STEP
+                  val n = gw * gh
+                  val cls = ByteArray(n)
+                  val mask = BooleanArray(n)
+
+                  // areas to ignore: scoreboard and boards (top), buttons (bottom right), minimap, right edge
+                  val top = (gh * 0.14f).toInt()
+                  val ctrlX = (gw * 0.68f).toInt()
+                  val ctrlY = (gh * 0.38f).toInt()
+                  val edgeX = (gw * 0.965f).toInt()
+                  val mapX0 = (gw * 0.43f).toInt()
+                  val mapX1 = (gw * 0.58f).toInt()
+                  val mapY = (gh * 0.78f).toInt()
+
+                  for (gy in 0 until gh) {
+                      val rowBase = gy * STEP * w
+                      for (gx in 0 until gw) {
+                          val c = px[rowBase + gx * STEP]
+                          val r = (c shr 16) and 255
+                          val g = (c shr 8) and 255
+                          val b = c and 255
+                          val idx = gy * gw + gx
+                          if (isGreen(r, g, b)) {
+                              cls[idx] = GREEN.toByte()
+                              continue
+                          }
+                          val excluded = gy < top ||
+                              (gx > ctrlX && gy > ctrlY) ||
+                              gx > edgeX ||
+                              (gx >= mapX0 && gx <= mapX1 && gy > mapY)
+                          if (excluded) continue
+                          if (b > 170 && g > 160 && r < 100 && b - r > 100 && g - r > 90) {
+                              cls[idx] = 1
+                          } else {
+                              mask[idx] = true
+                              if (r > 200 && g > 200 && b > 200) cls[idx] = 2
+                          }
+                      }
+                  }
+
+                  // ---- players: figures standing on the grass (thin lines removed) ----
+                  val opened = dilate(erode(mask, gw, gh), gw, gh)
+                  val pm = ByteArray(n)
+                  for (i in 0 until n) {
+                      if (opened[i]) pm[i] = BLOB.toByte()
+                  }
+                  val blobs = ArrayList<IntArray>()
+                  for (c in components(pm, gw, gh, BLOB, 10, 1500)) {
+                      val bw = c[2] - c[0] + 1
+                      val bh = c[3] - c[1] + 1
+                      if (bw < 2 || bw > 18) continue
+                      if (bh < 5 || bh > 45) continue
+                      val ratio = bh.toFloat() / bw
+                      if (ratio < 0.8f || ratio > 7f) continue
+                      if (greenRatio(cls, gw, gh, c, 3) < 0.35f) continue
+                      blobs.add(c)
+                  }
+
+                  // ---- me: the small cyan marker above my player ----
+                  var markerBox: IntArray? = null
+                  var markerScore = 0f
+                  for (c in components(cls, gw, gh, 1, 4, 120)) {
+                      val bw = c[2] - c[0] + 1
+                      val bh = c[3] - c[1] + 1
+                      if (bw < 3 || bw > 14 || bh < 3 || bh > 14) continue
+                      val fill = c[4].toFloat() / (bw * bh)
+                      if (fill < 0.3f || fill > 0.95f) continue
+                      val gr = greenRatio(cls, gw, gh, c, 2)
+                      if (gr < 0.4f) continue
+                      val score = gr + fill
+                      if (score > markerScore) {
+                          markerScore = score
+                          markerBox = c
+                      }
+                  }
+
+                  var me: Obj? = null
+                  var meIndex = -1
+                  val mk = markerBox
+                  if (mk != null) {
+                      val mcx = (mk[0] + mk[2]) / 2
+                      var bestD = 100000
+                      for (i in blobs.indices) {
+                          val b = blobs[i]
+                          val bcx = (b[0] + b[2]) / 2
+                          val dx = abs(bcx - mcx)
+                          val dy = b[1] - mk[3]
+                          if (dx <= 9 && dy >= -4 && dy <= 16) {
+                              val d = dx + abs(dy)
+                              if (d < bestD) {
+                                  bestD = d
+                                  meIndex = i
+                              }
+                          }
+                      }
+                      if (meIndex >= 0) {
+                          me = obj(blobs[meIndex], 6f)
+                      } else {
+                          me = Obj((mk[0] + mk[2] + 1) * STEP / 2f, (mk[3] + 1) * STEP + h * 0.055f, h * 0.07f, h * 0.14f)
+                      }
+                  }
+
+                  // ---- ball: small round white blob on grass ----
+                  var ball: Obj? = null
+                  var bestScore = 0f
+                  for (c in components(cls, gw, gh, 2, 3, 80)) {
+                      val bw = c[2] - c[0] + 1
+                      val bh = c[3] - c[1] + 1
+                      if (bw > 14 || bh > 14) continue
+                      val aspect = bw.toFloat() / bh
+                      if (aspect < 0.5f || aspect > 2.0f) continue
+                      val fill = c[4].toFloat() / (bw * bh)
+                      if (fill < 0.45f) continue
+                      val gr = greenRatio(cls, gw, gh, c, 2)
+                      if (gr < 0.55f) continue
+                      val score = fill + gr - abs(aspect - 1f) * 0.5f
+                      if (score > bestScore) {
+                          bestScore = score
+                          ball = obj(c, 16f)
+                      }
+                  }
+
+                  // ---- team of each player: which shirt colour fits best ----
+                  val hasMate = mate != null
+                  val hasOpp = opp != null
+                  val mr = if (mate != null) (mate shr 16) and 255 else 0
+                  val mg = if (mate != null) (mate shr 8) and 255 else 0
+                  val mb = if (mate != null) mate and 255 else 0
+                  val orr = if (opp != null) (opp shr 16) and 255 else 0
+                  val og = if (opp != null) (opp shr 8) and 255 else 0
+                  val ob = if (opp != null) opp and 255 else 0
+                  val limit = 76 * 76
+
+                  // average colour of each player's torso
+                  val feats = ArrayList<IntArray>()
+                  for (c in blobs) {
+                      val hh = c[3] - c[1] + 1
+                      val ya = c[1] + (hh * 0.2f).toInt()
+                      val yb = c[1] + (hh * 0.6f).toInt()
+                      var sr = 0
+                      var sg = 0
+                      var sb = 0
+                      var cnt = 0
+                      for (y in ya..yb) {
+                          for (x in c[0]..c[2]) {
+                              if (pm[y * gw + x].toInt() != BLOB) continue
+                              val col = px[(y * STEP) * w + x * STEP]
+                              sr += (col shr 16) and 255
+                              sg += (col shr 8) and 255
+                              sb += col and 255
+                              cnt++
+                          }
+                      }
+                      if (cnt == 0) {
+                          feats.add(intArrayOf(-1, 0, 0))
+                      } else {
+                          feats.add(intArrayOf(sr / cnt, sg / cnt, sb / cnt))
+                      }
+                  }
+
+                  val mates = ArrayList<Obj>()
+                  val opps = ArrayList<Obj>()
+                  val others = ArrayList<Obj>()
+                  val meF: IntArray? = if (meIndex >= 0) feats[meIndex] else null
+                  for (i in blobs.indices) {
+                      if (i == meIndex) continue
+                      val box = obj(blobs[i], 6f)
+                      val f = feats[i]
+                      if (f[0] < 0) {
+                          others.add(box)
+                      } else if (meF != null && meF[0] >= 0) {
+                          // teammates have a shirt like mine, everyone else is an opponent
+                          val dr = f[0] - meF[0]
+                          val dg = f[1] - meF[1]
+                          val db = f[2] - meF[2]
+                          if (dr * dr + dg * dg + db * db < limit) mates.add(box) else opps.add(box)
+                      } else if (hasMate || hasOpp) {
+                          // my player not found: use the colours picked by hand
+                          var dm = Int.MAX_VALUE
+                          var dop = Int.MAX_VALUE
+                          if (hasMate) {
+                              val dr = f[0] - mr
+                              val dg = f[1] - mg
+                              val db = f[2] - mb
+                              dm = dr * dr + dg * dg + db * db
+                          }
+                          if (hasOpp) {
+                              val dr = f[0] - orr
+                              val dg = f[1] - og
+                              val db = f[2] - ob
+                              dop = dr * dr + dg * dg + db * db
+                          }
+                          if (dm < 10000 && dm <= dop) {
+                              mates.add(box)
+                          } else if (dop < 10000) {
+                              opps.add(box)
+                          } else {
+                              others.add(box)
+                          }
+                      } else {
+                          others.add(box)
+                      }
+                  }
+                  return Detection(me, ball, mates, opps, others)
+              }
+          }
+
+          class DebugView(ctx: Context) : View(ctx) {
+              var det: Detection? = null
+              var status: String = ""
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val text = Paint(Paint.ANTI_ALIAS_FLAG)
+
+              init {
+                  paint.style = Paint.Style.STROKE
+                  paint.strokeWidth = 4f
+                  text.textSize = 34f
+                  text.color = Color.WHITE
+                  text.setShadowLayer(5f, 0f, 0f, Color.BLACK)
+              }
+
+              private fun box(c: Canvas, o: Obj, color: Int) {
+                  paint.color = color
+                  c.drawRect(o.x - o.w / 2f, o.y - o.h / 2f, o.x + o.w / 2f, o.y + o.h / 2f, paint)
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val d = det
+                  if (d != null) {
+                      for (o in d.others) box(canvas, o, 0xFFBDBDBD.toInt())
+                      for (o in d.mates) box(canvas, o, 0xFFFFEB3B.toInt())
+                      for (o in d.opps) box(canvas, o, 0xFFFF1744.toInt())
+                      val b = d.ball
+                      if (b != null) box(canvas, b, 0xFFFF9800.toInt())
+                      val m = d.me
+                      if (m != null) box(canvas, m, 0xFFFF00FF.toInt())
+                  }
+                  canvas.drawText(status, 24f, 60f, text)
+              }
+          }
+          GAMEAI_EOF
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GameAI-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
 
